@@ -1,0 +1,33 @@
+name: guardrails
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  iac-guardrails:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Hardened AKS/EKS Terraform must pass Rego guardrails
+        run: |
+          docker run --rm -v "$PWD:/project" -w /project openpolicyagent/conftest \
+            test terraform/aks/main.tf terraform/eks/main.tf -p policies/conftest --parser hcl2
+
+      - name: Insecure examples must be caught (proves policies work)
+        run: |
+          if docker run --rm -v "$PWD:/project" -w /project openpolicyagent/conftest \
+               test terraform/insecure/aks.tf terraform/insecure/eks.tf -p policies/conftest --parser hcl2; then
+            echo "::error::insecure Terraform passed policy — guardrails are broken"; exit 1
+          fi
+
+      - uses: hashicorp/setup-terraform@v3
+
+      - name: terraform validate (AKS + EKS)
+        run: |
+          for d in terraform/aks terraform/eks; do
+            (cd "$d" && terraform init -backend=false -input=false && terraform validate)
+          done

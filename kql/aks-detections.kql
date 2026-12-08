@@ -1,0 +1,40 @@
+// Sentinel / Log Analytics hunting queries for AKS control-plane audit logs.
+// Source: diagnostic setting "kube-audit-admin" from terraform/aks/main.tf (AzureDiagnostics mode).
+// Each query maps to something you did locally in this lab.
+
+// 1. kubectl exec into a pod (lab step 08: shell in API pod)
+AzureDiagnostics
+| where Category == "kube-audit-admin"
+| extend e = parse_json(log_s)
+| where e.verb == "create" and e.objectRef.subresource == "exec"
+| project TimeGenerated, user = tostring(e.user.username), ns = tostring(e.objectRef.namespace),
+          pod = tostring(e.objectRef.name), sourceIP = tostring(e.sourceIPs[0])
+
+// 2. Anyone bound to cluster-admin (lab step 05: ci-deployer)
+AzureDiagnostics
+| where Category == "kube-audit-admin"
+| extend e = parse_json(log_s)
+| where e.objectRef.resource in ("clusterrolebindings", "rolebindings")
+      and e.verb in ("create", "update", "patch")
+      and tostring(e.requestObject.roleRef.name) == "cluster-admin"
+| project TimeGenerated, actor = tostring(e.user.username), binding = tostring(e.objectRef.name),
+          subjects = tostring(e.requestObject.subjects)
+
+// 3. Privileged / hostPath pod creation attempts (lab step 03: bad-pod.yaml)
+AzureDiagnostics
+| where Category == "kube-audit-admin"
+| extend e = parse_json(log_s)
+| where e.objectRef.resource == "pods" and e.verb == "create"
+| extend spec = tostring(e.requestObject.spec)
+| where spec has '"privileged":true' or spec has '"hostPath"' or spec has '"hostPID":true'
+| project TimeGenerated, actor = tostring(e.user.username), ns = tostring(e.objectRef.namespace),
+          allowed = tostring(e.annotations["authorization.k8s.io/decision"]), status = toint(e.responseStatus.code)
+
+// 4. Burst of forbidden (403) requests — RBAC probing / stolen token
+AzureDiagnostics
+| where Category == "kube-audit-admin"
+| extend e = parse_json(log_s)
+| where toint(e.responseStatus.code) == 403
+| summarize attempts = count(), resources = make_set(tostring(e.objectRef.resource), 10)
+          by user = tostring(e.user.username), bin(TimeGenerated, 5m)
+| where attempts > 10
